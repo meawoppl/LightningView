@@ -1,13 +1,14 @@
 // --- Image Loading & Helper Functions ---
+use fitsio_pure::{
+    image::{self as fits_image, Blank, Region},
+    stream::FitsReader,
+};
 use image::{codecs::gif::GifDecoder, imageops, AnimationDecoder, DynamicImage, ImageReader, Luma};
 use jxl_oxide::integration::JxlDecoder;
 use libjpeg_turbo_rs as ljt;
-use ndarray::{s, Array, Array2, IxDyn};
 use rayon::prelude::*;
-use rustronomy_fits as rsf;
 use std::{
     env,
-    error::Error,
     fs,
     io::BufReader,
     path::{Path, PathBuf},
@@ -268,19 +269,19 @@ fn load_raw(path: &str) -> Result<DynamicImage, String> {
 
 fn load_fits(path: &str) -> Result<DynamicImage, String> {
     log::debug!("Loading FITS: {}", path);
-    let mut fits = rsf::Fits::open(Path::new(path)).map_err(|e| format!("FITS open error: {}", e))?;
-    let hdu = fits.remove_hdu(0).ok_or_else(|| "FITS HDU error: failed to remove HDU".to_string())?;
-    let data = hdu.to_parts().1.ok_or("No data in FITS HDU")?;
-
-    let array = match data {
-        rsf::Extension::Image(img) => rgb_to_grayscale(img.as_owned_f32_array()),
-        _ => Err("No image data found in FITS".into()),
+    let (mut data_f32, naxes) = read_fits_plane(path, 0)?;
+    let (width, height) = (naxes[0], naxes[1]);
+    if naxes.len() == 3 {
+        // An RGB cube is read one plane at a time, so only one is held beside the result.
+        data_f32.par_iter_mut().for_each(|r| *r *= 0.2989);
+        for (plane, weight) in [(1, 0.5870), (2, 0.1140)] {
+            let (channel, _) = read_fits_plane(path, plane)?;
+            data_f32
+                .par_iter_mut()
+                .zip(&channel)
+                .for_each(|(gray, &c)| *gray += c * weight);
+        }
     }
-    .map_err(|e| format!("FITS data conversion error: {}", e))?;
-
-    let (height, width) = (array.shape()[0], array.shape()[1]);
-    #[allow(deprecated)]
-    let mut data_f32: Vec<f32> = array.into_raw_vec();
 
     let (min_val, max_val) = data_f32
         .par_iter()
@@ -304,13 +305,26 @@ fn load_fits(path: &str) -> Result<DynamicImage, String> {
         .ok_or_else(|| "Failed to create image from FITS data".to_string())
 }
 
-fn rgb_to_grayscale(rgb_image: Result<Array<f32, IxDyn>, Box<dyn Error>>) -> Result<Array2<f32>, Box<dyn Error>> {
-    let rgb_array = rgb_image?;
-    let shape = rgb_array.shape();
-    if shape.len() != 3 || shape[2] != 3 {
-        return Err("Invalid shape: Expected (H, W, 3)".into());
-    }
-    Ok(&rgb_array.slice(s![.., .., 0]) * 0.2989 + &rgb_array.slice(s![.., .., 1]) * 0.5870 + &rgb_array.slice(s![.., .., 2]) * 0.1140)
+/// Streams plane `plane` of the first HDU holding a 2D image or an RGB cube
+/// (NAXIS3 = 3) from the file, returning it with the HDU's dimensions.
+fn read_fits_plane(path: &str, plane: usize) -> Result<(Vec<f32>, Vec<usize>), String> {
+    let mut fits = FitsReader::open(path).map_err(|e| format!("FITS open error: {}", e))?;
+    // Tile-compressed images live in an extension behind an empty primary.
+    let naxes = loop {
+        let hdu = fits
+            .next_image_hdu()
+            .map_err(|e| format!("FITS open error: {}", e))?
+            .ok_or("No image data found in FITS")?;
+        match fits_image::image_dimensions(hdu) {
+            Ok(naxes) if matches!(naxes[..], [_, _] | [_, _, 3]) => break naxes,
+            _ => continue,
+        }
+    };
+    // BLANK pixels read as NaN, which the stretch leaves out of its range and draws black.
+    let pixels = fits
+        .read_physical(&Region::Plane(plane), Blank::Nan)
+        .map_err(|e| format!("FITS data conversion error: {}", e))?;
+    Ok((pixels, naxes))
 }
 
 /// Read `dir` and return every supported image file inside it, sorted by
@@ -410,6 +424,25 @@ mod tests {
         let _ = fs::remove_file(&path);
         let decoded = decoded.expect("mislabelled PNG-in-.jpg should still decode");
         assert_eq!((decoded.width(), decoded.height()), (8, 6));
+    }
+
+    /// A mono 16-bit FITS (the common camera/stack output) decodes with NAXIS1 as
+    /// the width, and an RGB cube (NAXIS3 = 3) of the same size decodes too.
+    #[test]
+    fn decodes_mono_and_rgb_fits() {
+        let (w, h) = (8, 6);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        for naxes in [vec![w, h], vec![w, h, 3]] {
+            let pixels: Vec<i16> = (0..naxes.iter().product::<usize>() as i16).collect();
+            let bytes = fits_image::build_image_hdu(16, &naxes, &fits_image::ImageData::I16(pixels)).unwrap();
+            let path = env::temp_dir().join(format!("lv_fits_{}_{}.fits", naxes.len(), nanos));
+            fs::write(&path, bytes).unwrap();
+
+            let decoded = decode_image_data(&path);
+            let _ = fs::remove_file(&path);
+            let decoded = decoded.expect("FITS image should decode");
+            assert_eq!((decoded.width(), decoded.height()), (w as u32, h as u32));
+        }
     }
 
     /// Encode a JPEG in memory and decode it back through libjpeg-turbo, at full
