@@ -900,9 +900,9 @@ checksum = "3e0f1c7c3a72c66fd80abe965175f7523475c0489a87d3ff9d6e8c87d87a9d2d"
 
 [[package]]
 name = "fitsio-pure"
-version = "0.31.0"
+version = "0.31.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e9667c1a6e535fabf7312a3b92eab54d3edbe47bc2ab8d4d7946a66cd2c0f8e"
+checksum = "89852a2668ecd6ed5d7d4bf3024a4173f23482606be182dab9114b989e628562"
 dependencies = [
  "bytemuck",
  "libm",
